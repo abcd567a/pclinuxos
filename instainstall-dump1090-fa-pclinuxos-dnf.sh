@@ -223,7 +223,7 @@ case "$1" in
 esac
 EOF
 chmod +x /etc/init.d/dump1090-fa
-service dump1090-fa status
+service dump1090-fa status || true
 
 chkconfig --add dump1090-fa
 chkconfig dump1090-fa on
