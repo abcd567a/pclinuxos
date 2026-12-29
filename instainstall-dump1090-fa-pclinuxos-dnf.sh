@@ -10,32 +10,47 @@ fi
 
 INSTALL_DIRECTORY="/usr/local/adsb"
 mkdir -p "${INSTALL_DIRECTORY}"
-
-echo -e "\e[32mInstalling build tools and core dependencies via DNF...\e[39m"
-dnf install -y \
+echo " "
+echo -e "\e[1;32mInstalling available build tools via DNF...\e[0;39m"
+echo " "
+sleep 3
+dnf install -y --skip-unavailable \
   git \
   gcc \
   gcc-c++ \
   make \
-  pkg-config \
-  wget \
-  lighttpd
+  cmake \
+  pkgconf-pkg-config \
+  wget
 
-# Probe & install matching PCLinuxOS x86_64/standard devel package names
-install_devel_pkg() {
+# Helper: try installing any matching package name from PCLinuxOS DNF repos
+install_first_match() {
     for candidate in "$@"; do
         if dnf info "$candidate" >/dev/null 2>&1; then
             dnf install -y "$candidate"
             return 0
         fi
     done
-    echo -e "\e[33mWarning: None of [$*] found in repo; continuing...\e[39m"
     return 1
 }
 
-install_devel_pkg lib64rtlsdr-devel librtlsdr-devel rtl-sdr-devel
-install_devel_pkg lib64ncurses-devel libncurses-devel ncurses-devel
-install_devel_pkg lib64usb1.0-devel libusb1.0-devel lib64usb-devel
+install_first_match lib64ncurses-devel libncurses-devel ncurses-devel || true
+install_first_match lib64usb1.0-devel libusb1.0-devel lib64usb-devel libusb-devel || true
+
+# Check for librtlsdr headers; build Osmocom rtl-sdr from source if missing from repo
+if ! install_first_match lib64rtlsdr-devel librtlsdr-devel rtl-sdr-devel; then
+    if ! pkg-config --exists librtlsdr; then
+        echo -e "\e[33mlibrtlsdr-devel not found in DNF repo; building Osmocom rtl-sdr from source...\e[39m"
+        cd "${INSTALL_DIRECTORY}"
+        rm -rf rtl-sdr
+        git clone --depth 1 https://github.com/osmocom/rtl-sdr.git
+        mkdir -p rtl-sdr/build && cd rtl-sdr/build
+        cmake ../ -DINSTALL_UDEV_RULES=ON -DDETACH_KERNEL_DRIVER=ON -DCMAKE_INSTALL_PREFIX=/usr
+        make -j"$(nproc)"
+        make install
+        ldconfig
+    fi
+fi
 
 cd "${INSTALL_DIRECTORY}"
 
@@ -44,11 +59,15 @@ if [[ -d dump1090 ]]; then
     mv dump1090 "dump1090-old-$RANDOM"
 fi
 
-echo -e "\e[32mCloning dump1090-fa source code...\e[39m"
-git clone --depth 1 https://github.com
+echo " "
+echo -e "\e[1;32mCloning dump1090-fa source code...\e[0;39m"
+echo " "
+sleep 3
+git clone --depth 1 https://github.com/flightaware/dump1090.git
 cd "${INSTALL_DIRECTORY}/dump1090"
 
 echo -e "\e[32mCompiling dump1090-fa (RTL-SDR only)...\e[39m"
+sed -i 's/char strFl\[7\]/char strFl[16]/g' interactive.c
 make -j"$(nproc)" BLADERF=no HACKRF=no LIMESDR=no SOAPYSDR=no
 
 echo -e "\e[32mInstalling dump1090-fa binaries, config, and SkyAware web files...\e[39m"
@@ -70,9 +89,11 @@ if ! id -u dump1090 >/dev/null 2>&1; then
     fi
 fi
 
+echo " "
 echo -e "\e[32mInstalling RTL-SDR udev rules and blacklisting DVB-T kernel modules...\e[39m"
+echo " "
 if [[ ! -f /etc/udev/rules.d/rtl-sdr.rules ]]; then
-    wget -O /etc/udev/rules.d/rtl-sdr.rules https://githubusercontent.com
+    wget -O /etc/udev/rules.d/rtl-sdr.rules https://githubusercontent.com/abcd567a/temp/master/rtl-sdr.rules
 fi
 
 cat << 'EOF' > /etc/modprobe.d/blacklist-rtlsdr.conf
@@ -82,20 +103,11 @@ blacklist rtl2830
 EOF
 
 udevadm control --reload-rules || true
+echo " "
+echo -e "\e[1;32mInstalling SysVinit script for dump1090-fa...\e[0;39m"
+echo " "
+sleep 3
 
-echo -e "\e[32mConfiguring Lighttpd for SkyAware web map...\e[39m"
-mkdir -p /etc/lighttpd/conf.d
-cp debian/lighttpd/89-dump1090-fa.conf /etc/lighttpd/conf.d/89-dump1090-fa.conf
-
-if [[ -f /etc/lighttpd/lighttpd.conf ]] && ! grep -q 'conf.d/\*.conf' /etc/lighttpd/lighttpd.conf; then
-    echo 'include_shell "cat /etc/lighttpd/conf.d/*.conf 2>/dev/null"' >> /etc/lighttpd/lighttpd.conf
-fi
-
-if [[ -f /etc/lighttpd/lighttpd.conf ]] && ! grep -q 'mod_alias' /etc/lighttpd/lighttpd.conf; then
-    sed -i 's/server.modules = (/server.modules = (\n    "mod_alias",\n    "mod_setenv",/' /etc/lighttpd/lighttpd.conf || true
-fi
-
-echo -e "\e[32mInstalling SysVinit script for dump1090-fa...\e[39m"
 cat << 'EOF' > /etc/init.d/dump1090-fa
 #!/bin/bash
 
@@ -118,26 +130,23 @@ DAEMON=/usr/bin/dump1090-fa
 STARTFILE=/usr/share/dump1090-fa/start-dump1090-fa
 RUNDIR=/var/run/dump1090-fa
 WRITEJSON=" --write-json $RUNDIR "
-PIDFILE=/var/run/dump1090-fa.pid
 LOGFILE=/var/log/dump1090-fa.log
 RUNAS=dump1090
 
 test -x "$DAEMON" || exit 5
 
+get_pid() {
+    pgrep -u "$RUNAS" -x dump1090-fa | head -n 1
+}
+
 is_running() {
-    if [ -f "$PIDFILE" ]; then
-        PID=$(cat "$PIDFILE")
-        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
-            return 0
-        fi
-    fi
-    return 1
+    [ -n "$(get_pid)" ]
 }
 
 start() {
     echo -n "Starting adsb-decoder (dump1090-fa): "
     if is_running; then
-        echo "already running (PID $(cat "$PIDFILE"))."
+        echo "already running (PID $(get_pid))."
         return 0
     fi
 
@@ -149,15 +158,14 @@ start() {
     chown "$RUNAS" "$RUNDIR"
     chmod 0755 "$RUNDIR"
 
-    su -s /bin/bash "$RUNAS" -c "nohup $STARTFILE $WRITEJSON >> $LOGFILE 2>&1 & echo \$! > $PIDFILE"
-    sleep 1
+    su -s /bin/bash "$RUNAS" -c "nohup $STARTFILE $WRITEJSON >> $LOGFILE 2>&1 &"
+    sleep 2
 
     if is_running; then
-        echo "OK"
+        echo "OK (PID $(get_pid))"
         return 0
     else
         echo "FAILED"
-        rm -f "$PIDFILE"
         return 1
     fi
 }
@@ -166,28 +174,26 @@ stop() {
     echo -n "Stopping adsb-decoder (dump1090-fa): "
     if ! is_running; then
         echo "not running."
-        rm -f "$PIDFILE"
         return 0
     fi
 
-    PID=$(cat "$PIDFILE")
+    PID=$(get_pid)
     kill "$PID" 2>/dev/null
     for i in 1 2 3 4 5; do
-        kill -0 "$PID" 2>/dev/null || break
+        is_running || break
         sleep 1
     done
-    if kill -0 "$PID" 2>/dev/null; then
-        kill -9 "$PID" 2>/dev/null
+    if is_running; then
+        kill -9 "$(get_pid)" 2>/dev/null
     fi
 
-    rm -f "$PIDFILE"
     echo "OK"
     return 0
 }
 
 status() {
     if is_running; then
-        echo "dump1090-fa is running (PID $(cat "$PIDFILE"))."
+        echo "dump1090-fa is running (PID $(get_pid))."
         return 0
     else
         echo "dump1090-fa is stopped."
@@ -216,17 +222,83 @@ case "$1" in
         ;;
 esac
 EOF
-
 chmod +x /etc/init.d/dump1090-fa
+service dump1090-fa status
+
 chkconfig --add dump1090-fa
 chkconfig dump1090-fa on
-chkconfig lighttpd on
-
 service dump1090-fa start || true
-service lighttpd restart || true
+
+echo " "
+echo -e "\e[1;32mSetting up web server for SkyAware map...\e[0;39m"
+echo " "
+sleep 3
+if install_first_match nginx; then
+    mkdir -p /etc/nginx/conf.d
+
+    # Prevent duplicate default_server conflict with stock nginx.conf on port 80
+    if [ -f /etc/nginx/nginx.conf ]; then
+        cp -n /etc/nginx/nginx.conf /etc/nginx/nginx.conf.bak
+        sed -i 's/listen[[:space:]]\+80[[:space:]]\+default_server;/listen 80;/g' /etc/nginx/nginx.conf
+        sed -i 's/listen[[:space:]]\+\[::\]:80[[:space:]]\+default_server;/listen [::]:80;/g' /etc/nginx/nginx.conf
+    fi
+
+    cat << 'EOF' > /etc/nginx/conf.d/dump1090-fa.conf
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    listen 8080;
+    listen [::]:8080;
+    server_name _;
+
+    # Redirect root and slash-less /skyaware to /skyaware/
+    location = / {
+        return 301 /skyaware/;
+    }
+
+    location = /skyaware {
+        return 301 /skyaware/;
+    }
+
+    # Live aircraft JSON data (1090 MHz & optional 978 MHz UAT)
+    location /skyaware/data/ {
+        alias /var/run/dump1090-fa/;
+        add_header Access-Control-Allow-Origin *;
+    }
+
+    location /skyaware/data-978/ {
+        alias /var/run/skyaware978/;
+        add_header Access-Control-Allow-Origin *;
+    }
+
+    # SkyAware web interface
+    location /skyaware/ {
+        alias /usr/share/dump1090-fa/html/;
+        index index.html;
+    }
+}
+EOF
+
+echo -e "\e[1;32mOpening Firewall for Skyaware map (8080/tcp and 80/tcp)\e[0;39m"
+ufw allow 8080/tcp
+ufw allow 80/tcp
+
+
+    NGINX_USER=$(id -u nginx >/dev/null 2>&1 && echo "nginx" || echo "nobody")
+    sed -i "s/_USER_/${NGINX_USER}/g" /etc/nginx/nginx.conf
+    nginx -t
+
+    chkconfig nginx on || true
+    service nginx restart || true
+    echo -e "\e[1;36mNginx configured! Open any one of following 2 addresses in browser\e[0;39m"
+    echo -e "\e[1;36m       $(ip route | grep -m1 -o -P 'src \K[0-9,.]*'):8080/skyaware/\e[0;39m"
+    echo -e "\e[1;36m       $(ip route | grep -m1 -o -P 'src \K[0-9,.]*')/skyaware/\e[0;39m"
+else
+    echo -e "\e[1;33mNote: Neither lighttpd nor nginx was installed automatically.\e[0;39m"
+    echo -e "\e[1;33mCheck available web servers with: dnf search nginx httpd\e[0;39m"
+fi
 
 echo ""
-echo -e "\e[32mDUMP1090-FA INSTALLATION COMPLETED ON PCLINUXOS\e[39m"
-echo -e "\e[31mREBOOT Computer so the DVB-T blacklist and udev rules take effect.\e[39m"
-echo -e "\e[36mWeb map URL after reboot: http://<IP-ADDRESS>/skyaware/ or http://<IP-ADDRESS>:8080/\e[39m"
+echo -e "\e[1;32mDUMP1090-FA INSTALLATION COMPLETED ON PCLINUXOS\e[0;39m"
+echo -e "\e[1;31mREBOOT Computer so the DVB-T blacklist and udev rules take effect.\e[0;39m"
 echo ""
