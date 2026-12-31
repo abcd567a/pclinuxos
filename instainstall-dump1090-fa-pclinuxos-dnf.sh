@@ -65,10 +65,10 @@ echo " "
 sleep 3
 git clone --depth 1 https://github.com/flightaware/dump1090.git
 cd "${INSTALL_DIRECTORY}/dump1090"
-
+VER=$(head -1 debian/changelog | sed -E 's/.*\(([^)]+)\).*/\1/')
 echo -e "\e[32mCompiling dump1090-fa (RTL-SDR only)...\e[39m"
 sed -i 's/char strFl\[7\]/char strFl[16]/g' interactive.c
-make -j"$(nproc)" BLADERF=no HACKRF=no LIMESDR=no SOAPYSDR=no
+make -j"$(nproc)" BLADERF=no HACKRF=no LIMESDR=no SOAPYSDR=no DUMP1090_VERSION="$VER"
 
 echo -e "\e[32mInstalling dump1090-fa binaries, config, and SkyAware web files...\e[39m"
 install -m 0755 dump1090 /usr/bin/dump1090-fa
